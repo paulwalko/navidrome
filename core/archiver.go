@@ -22,14 +22,19 @@ type Archiver interface {
 	ZipPlaylist(ctx context.Context, id string, format string, bitrate int, w io.Writer) error
 }
 
-func NewArchiver(ms MediaStreamer, ds model.DataStore, shares Share) Archiver {
-	return &archiver{ds: ds, ms: ms, shares: shares}
+type ArtworkGetter interface {
+	Get(ctx context.Context, artID model.ArtworkID, size int, square bool) (io.ReadCloser, time.Time, error)
+}
+
+func NewArchiver(ms MediaStreamer, ds model.DataStore, shares Share, art ArtworkGetter) Archiver {
+	return &archiver{ds: ds, ms: ms, shares: shares, art: art}
 }
 
 type archiver struct {
 	ds     model.DataStore
 	ms     MediaStreamer
 	shares Share
+	art    ArtworkGetter
 }
 
 func (a *archiver) ZipAlbum(ctx context.Context, id string, format string, bitrate int, out io.Writer) error {
@@ -60,12 +65,37 @@ func (a *archiver) zipAlbums(ctx context.Context, id string, format string, bitr
 			file := a.albumFilename(mf, format, isMultiDisc)
 			_ = a.addFileToZip(ctx, z, mf, format, bitrate, file)
 		}
+		a.addCoverToZip(ctx, z, album[0])
 	}
 	err = z.Close()
 	if err != nil {
 		log.Error(ctx, "Error closing zip file", "id", id, err)
 	}
 	return err
+}
+
+func (a *archiver) addCoverToZip(ctx context.Context, z *zip.Writer, mf model.MediaFile) {
+	albumFolder := sanitizeName(mf.Album)
+	coverReader, _, err := a.art.Get(ctx, mf.CoverArtID(), 0, false)
+	if err != nil {
+		log.Warn(ctx, "Could not get cover art for album", "album", mf.Album, "albumId", mf.AlbumID, err)
+		return
+	}
+	defer coverReader.Close()
+
+	w, err := z.CreateHeader(&zip.FileHeader{
+		Name:     filepath.Join(albumFolder, "cover.jpg"),
+		Modified: mf.UpdatedAt,
+		Method:   zip.Store,
+	})
+	if err != nil {
+		log.Error(ctx, "Error creating zip entry for cover", "album", mf.Album, "albumId", mf.AlbumID, err)
+		return
+	}
+	_, err = io.Copy(w, coverReader)
+	if err != nil {
+		log.Error(ctx, "Error zipping cover file", "album", mf.Album, "albumId", mf.AlbumID, err)
+	}
 }
 
 func createZipWriter(out io.Writer, format string, bitrate int) *zip.Writer {
